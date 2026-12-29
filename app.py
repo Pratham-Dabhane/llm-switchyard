@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import os
 import time
 import uuid
 from typing import Literal
@@ -10,26 +11,30 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
+from providers import GeminiProvider, MockProvider, Provider, ProviderError, Usage
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 logger = logging.getLogger("chat")
 logging.basicConfig(level=logging.INFO, format="%(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 def log(event: str, **fields: object) -> None:
     logger.info(json.dumps({"event": event, **fields}))
 
 
-def load_model() -> str:
-    import os
+config = dotenv_values(".env")
 
-    value = os.environ.get("MOCK_MODEL") or dotenv_values(".env").get("MOCK_MODEL")
+
+def setting(name: str) -> str | None:
+    value = os.environ.get(name) or config.get(name)
     if not value:
-        log("config_missing", variable="MOCK_MODEL")
-    return value or "mock-v1"
+        log("config_missing", variable=name)
+    return value
 
 
-MOCK_MODEL = load_model()
+gemini_provider = GeminiProvider(setting("GEMINI_API_KEY"), setting("GEMINI_MODEL"))
+mock_provider = MockProvider()
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
 
@@ -44,7 +49,7 @@ class Message(StrictModel):
 
 class ChatRequest(StrictModel):
     messages: list[Message] = Field(min_length=1)
-    provider: Literal["auto", "mock"] = "auto"
+    provider: Literal["auto", "mock", "gemini"] = "auto"
     model: str | None = None
     temperature: float = Field(default=0.2, ge=0, le=2)
     max_tokens: int = Field(default=512, ge=1, le=2048)
@@ -59,12 +64,6 @@ class ChatRequest(StrictModel):
         return self
 
 
-class Usage(BaseModel):
-    prompt_tokens: int
-    completion_tokens: int
-    total_tokens: int
-
-
 class Attempt(BaseModel):
     provider: str
     status: Literal["success"]
@@ -76,7 +75,7 @@ class ChatResponse(BaseModel):
     model: str
     content: str
     finish_reason: str
-    usage: Usage
+    usage: Usage | None
     latency_ms: int
     attempts: list[Attempt]
 
@@ -93,7 +92,8 @@ ERRORS = {
 }
 
 
-def error_response(request: Request, code: str, provider: str | None = None):
+def error_response(request: Request, code: str, provider: str | None = None,
+                   retryable_override: bool | None = None):
     status, message, retryable = ERRORS[code]
     return JSONResponse(
         status_code=status,
@@ -102,7 +102,7 @@ def error_response(request: Request, code: str, provider: str | None = None):
             "error": {
                 "code": code,
                 "message": message,
-                "retryable": retryable,
+                "retryable": retryable if retryable_override is None else retryable_override,
                 "provider": provider,
             },
         },
@@ -133,16 +133,6 @@ async def http_error(request: Request, exc: HTTPException):
     return error_response(request, "invalid_request")
 
 
-class MockProvider:
-    async def complete(self, request: ChatRequest) -> str:
-        if request.model == "mock-timeout":
-            raise TimeoutError
-        return "This is a mock response."
-
-
-mock_provider = MockProvider()
-
-
 @app.get("/health")
 async def health(request: Request):
     return {"request_id": request.state.request_id, "status": "ok"}
@@ -150,20 +140,23 @@ async def health(request: Request):
 
 @app.post("/v1/chat", response_model=ChatResponse)
 async def chat(body: ChatRequest, request: Request):
-    start = time.monotonic()
+    provider_name = "gemini" if body.provider == "gemini" else "mock"
+    provider: Provider = gemini_provider if provider_name == "gemini" else mock_provider
     try:
-        content = await asyncio.wait_for(mock_provider.complete(body), body.timeout_seconds)
+        result = await asyncio.wait_for(provider.complete(body), body.timeout_seconds)
+    except ProviderError as exc:
+        return error_response(request, exc.code, exc.provider, exc.retryable)
     except TimeoutError:
-        return error_response(request, "provider_timeout", "mock")
+        return error_response(request, "provider_timeout", provider_name)
     except Exception:
-        return error_response(request, "provider_error", "mock")
+        return error_response(request, "provider_error", provider_name)
     return ChatResponse(
         request_id=request.state.request_id,
-        provider="mock",
-        model=body.model or MOCK_MODEL,
-        content=content,
-        finish_reason="stop",
-        usage=Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0),
-        latency_ms=int((time.monotonic() - start) * 1000),
-        attempts=[Attempt(provider="mock", status="success")],
+        provider=provider_name,
+        model=result.model,
+        content=result.content,
+        finish_reason=result.finish_reason,
+        usage=result.usage,
+        latency_ms=result.latency_ms,
+        attempts=[Attempt(provider=provider_name, status="success")],
     )

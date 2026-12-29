@@ -11,3 +11,9 @@ Offline: Ollama(Local) — [reason: free, offline]
 - Gemini 3.8 Flash: 5 RPM / 250K TPM / 20 RPD
 - Groq openai/gpt-oss-120b: 10 RPM / 100 RPD / 8K TPM / 200K TPD
 - Z.ai GLM-4.7-Flash: concurrency 1
+
+## D2 — API Contracts
+POST /v1/chat takes messages[], provider="auto", temperature 0.2, max_tokens 512, timeout 30s, non-streaming. Every response has request_id + attempts[], one success shape, one error shape. Bad request never falls back; 429/timeout/auth/blocked do.
+
+## D3 - Adapters
+Will write my own small adapters per provider instead of using LiteLLM. As there are only 3 providers, will revisit if more are added.
