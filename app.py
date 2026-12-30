@@ -1,4 +1,3 @@
-import asyncio
 import json
 import logging
 import os
@@ -11,7 +10,8 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
-from providers import GeminiProvider, MockProvider, Provider, ProviderError, Usage
+from providers import GeminiProvider, MockProvider, OpenAICompatibleProvider, Usage
+from router import Attempt, FailedAttempt, RoutingError, route
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 logger = logging.getLogger("chat")
@@ -34,6 +34,12 @@ def setting(name: str) -> str | None:
 
 
 gemini_provider = GeminiProvider(setting("GEMINI_API_KEY"), setting("GEMINI_MODEL"))
+groq_provider = OpenAICompatibleProvider(
+    "groq", "https://api.groq.com/openai/v1", setting("GROQ_API_KEY"), setting("GROQ_MODEL")
+)
+zai_provider = OpenAICompatibleProvider(
+    "zai", "https://api.z.ai/api/paas/v4", setting("ZAI_API_KEY"), setting("ZAI_MODEL")
+)
 mock_provider = MockProvider()
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -49,7 +55,7 @@ class Message(StrictModel):
 
 class ChatRequest(StrictModel):
     messages: list[Message] = Field(min_length=1)
-    provider: Literal["auto", "mock", "gemini"] = "auto"
+    provider: Literal["auto", "mock", "gemini", "groq", "zai"] = "auto"
     model: str | None = None
     temperature: float = Field(default=0.2, ge=0, le=2)
     max_tokens: int = Field(default=512, ge=1, le=2048)
@@ -62,11 +68,6 @@ class ChatRequest(StrictModel):
         if sum(len(message.content) for message in self.messages) > 32_000:
             raise ValueError("Content exceeds limit")
         return self
-
-
-class Attempt(BaseModel):
-    provider: str
-    status: Literal["success"]
 
 
 class ChatResponse(BaseModel):
@@ -93,7 +94,7 @@ ERRORS = {
 
 
 def error_response(request: Request, code: str, provider: str | None = None,
-                   retryable_override: bool | None = None):
+                   retryable_override: bool | None = None, attempts: list[Attempt] | None = None):
     status, message, retryable = ERRORS[code]
     return JSONResponse(
         status_code=status,
@@ -105,6 +106,7 @@ def error_response(request: Request, code: str, provider: str | None = None,
                 "retryable": retryable if retryable_override is None else retryable_override,
                 "provider": provider,
             },
+            **({"attempts": [a.model_dump() for a in attempts]} if attempts is not None else {}),
         },
     )
 
@@ -125,7 +127,9 @@ async def request_context(request: Request, call_next):
 
 @app.exception_handler(RequestValidationError)
 async def validation_error(request: Request, exc: RequestValidationError):
-    return error_response(request, "invalid_request")
+    return error_response(request, "invalid_request", attempts=[
+        FailedAttempt(provider="gateway", error_code="invalid_request")
+    ])
 
 
 @app.exception_handler(HTTPException)
@@ -140,16 +144,14 @@ async def health(request: Request):
 
 @app.post("/v1/chat", response_model=ChatResponse)
 async def chat(body: ChatRequest, request: Request):
-    provider_name = "gemini" if body.provider == "gemini" else "mock"
-    provider: Provider = gemini_provider if provider_name == "gemini" else mock_provider
+    start = time.monotonic()
+    providers = {"gemini": gemini_provider, "groq": groq_provider,
+                 "zai": zai_provider, "mock": mock_provider}
     try:
-        result = await asyncio.wait_for(provider.complete(body), body.timeout_seconds)
-    except ProviderError as exc:
-        return error_response(request, exc.code, exc.provider, exc.retryable)
-    except TimeoutError:
-        return error_response(request, "provider_timeout", provider_name)
-    except Exception:
-        return error_response(request, "provider_error", provider_name)
+        provider_name, result, attempts = await route(body, body.provider, providers)
+    except RoutingError as exc:
+        error = exc.error
+        return error_response(request, error.code, error.provider, error.retryable, exc.attempts)
     return ChatResponse(
         request_id=request.state.request_id,
         provider=provider_name,
@@ -157,6 +159,6 @@ async def chat(body: ChatRequest, request: Request):
         content=result.content,
         finish_reason=result.finish_reason,
         usage=result.usage,
-        latency_ms=result.latency_ms,
-        attempts=[Attempt(provider=provider_name, status="success")],
+        latency_ms=int((time.monotonic() - start) * 1000),
+        attempts=attempts,
     )

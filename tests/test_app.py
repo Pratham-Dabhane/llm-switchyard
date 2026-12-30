@@ -14,7 +14,7 @@ def check_id(response):
 def check_error(response, status=400, code="invalid_request"):
     assert response.status_code == status
     check_id(response)
-    assert set(response.json()) == {"request_id", "error"}
+    assert set(response.json()) in ({"request_id", "error"}, {"request_id", "error", "attempts"})
     assert set(response.json()["error"]) == {"code", "message", "retryable", "provider"}
     assert response.json()["error"]["code"] == code
 
@@ -37,14 +37,14 @@ def test_oversized_before_provider(monkeypatch):
 
 
 def test_timeout():
-    response = client.post("/v1/chat", json={**VALID, "model": "mock-timeout"})
+    response = client.post("/v1/chat", json={**VALID, "provider": "mock", "model": "mock-timeout"})
     check_error(response, 504, "provider_timeout")
     assert response.json()["error"]["retryable"] is True
     assert response.json()["error"]["provider"] == "mock"
 
 
 def test_success():
-    response = client.post("/v1/chat", json=VALID)
+    response = client.post("/v1/chat", json={**VALID, "provider": "mock"})
     assert response.status_code == 200
     check_id(response)
     data = response.json()

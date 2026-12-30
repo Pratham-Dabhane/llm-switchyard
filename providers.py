@@ -1,3 +1,4 @@
+import asyncio
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -23,7 +24,7 @@ class ProviderResult:
 
 
 class ProviderError(Exception):
-    def __init__(self, code: str, retryable: bool, provider: str):
+    def __init__(self, code: str, retryable: bool, provider: str | None):
         super().__init__(code)
         self.code = code
         self.retryable = retryable
@@ -80,6 +81,19 @@ class GeminiProvider:
             data["systemInstruction"] = {"parts": system}
         return data
 
+    @staticmethod
+    def is_auth_error(response: httpx.Response) -> bool:
+        try:
+            error = response.json().get("error") or {}
+            if error.get("status") in ("UNAUTHENTICATED", "PERMISSION_DENIED"):
+                return True
+            reasons = {"API_KEY_INVALID", "API_KEY_EXPIRED", "CREDENTIALS_INVALID",
+                       "ACCESS_TOKEN_EXPIRED", "ACCESS_TOKEN_SCOPE_INSUFFICIENT"}
+            return any(isinstance(detail, dict) and detail.get("reason") in reasons
+                       for detail in error.get("details", []) or [])
+        except (ValueError, TypeError, AttributeError):
+            return False
+
     async def complete(self, request: RequestLike) -> ProviderResult:
         if not self.api_key:
             raise self.error("provider_auth_error")
@@ -101,6 +115,10 @@ class GeminiProvider:
             raise self.error("provider_auth_error")
         if response.status_code == 429:
             raise self.error("provider_rate_limited", True)
+        if response.status_code == 400:
+            if self.is_auth_error(response):
+                raise self.error("provider_auth_error")
+            raise self.error("provider_error", True)
         if not response.is_success:
             raise self.error("provider_error", response.status_code >= 500)
         try:
@@ -126,5 +144,82 @@ class GeminiProvider:
                 content, self.model, {"STOP": "stop", "MAX_TOKENS": "length"}.get(reason, "other"),
                 usage, int((time.monotonic() - start) * 1000),
             )
+        except (ValueError, TypeError, AttributeError, KeyError, IndexError):
+            raise self.error("provider_error", True) from None
+
+
+class OpenAICompatibleProvider:
+    def __init__(self, name: str, base_url: str, api_key: str | None,
+                 model: str | None, transport=None):
+        self.name = name
+        self.base_url = base_url
+        self.api_key = api_key
+        self.model = model
+        self.transport = transport
+        self.lock = asyncio.Lock() if name == "zai" else None
+
+    def error(self, code: str, retryable: bool = False) -> ProviderError:
+        return ProviderError(code, retryable, self.name)
+
+    def payload(self, request: RequestLike) -> dict:
+        body = {
+            "model": self.model,
+            "messages": [{"role": m.role, "content": m.content} for m in request.messages],
+            "temperature": request.temperature,
+            "max_tokens": request.max_tokens,
+        }
+        if self.name == "zai":
+            body["thinking"] = {"type": "disabled"}
+        elif self.name == "groq":
+            body.update(reasoning_effort="low", include_reasoning=False)
+        return body
+
+    async def complete(self, request: RequestLike) -> ProviderResult:
+        if self.lock is not None:
+            async with self.lock:
+                return await self.call(request)
+        return await self.call(request)
+
+    async def call(self, request: RequestLike) -> ProviderResult:
+        if not self.api_key:
+            raise self.error("provider_auth_error")
+        if not self.model:
+            raise self.error("provider_error")
+        start = time.monotonic()
+        try:
+            async with httpx.AsyncClient(transport=self.transport, timeout=request.timeout_seconds) as client:
+                response = await client.post(
+                    f"{self.base_url}/chat/completions",
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                    json=self.payload(request),
+                )
+        except httpx.TimeoutException:
+            raise self.error("provider_timeout", True) from None
+        except httpx.HTTPError:
+            raise self.error("provider_error", True) from None
+        if response.status_code in (401, 403):
+            raise self.error("provider_auth_error")
+        if response.status_code == 429:
+            raise self.error("provider_rate_limited", True)
+        if response.status_code == 400:
+            raise self.error("provider_error", True)
+        if not response.is_success:
+            raise self.error("provider_error", response.status_code >= 500)
+        try:
+            data = response.json()
+            choice = data["choices"][0]
+            content = choice["message"]["content"]
+            if not isinstance(content, str):
+                raise ValueError
+            if choice.get("finish_reason") == "content_filter":
+                raise self.error("content_blocked")
+            metadata = data.get("usage")
+            usage = None if metadata is None else Usage(
+                prompt_tokens=metadata.get("prompt_tokens", 0),
+                completion_tokens=metadata.get("completion_tokens", 0),
+                total_tokens=metadata.get("total_tokens", 0),
+            )
+            return ProviderResult(content, self.model, choice.get("finish_reason") or "other",
+                                  usage, int((time.monotonic() - start) * 1000))
         except (ValueError, TypeError, AttributeError, KeyError, IndexError):
             raise self.error("provider_error", True) from None
