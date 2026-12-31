@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -12,6 +13,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
 from providers import GeminiProvider, MockProvider, OpenAICompatibleProvider, Usage
 from router import Attempt, FailedAttempt, RoutingError, route
+from stats import PROVIDERS, CounterStore, RedisCounterStore, empty_stats
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 logger = logging.getLogger("chat")
@@ -41,7 +43,20 @@ zai_provider = OpenAICompatibleProvider(
     "zai", "https://api.z.ai/api/paas/v4", setting("ZAI_API_KEY"), setting("ZAI_MODEL")
 )
 mock_provider = MockProvider()
+redis_url = os.environ.get("REDIS_URL") or config.get("REDIS_URL") or "redis://localhost:6379/0"
+counter_store: CounterStore = RedisCounterStore(redis_url)
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+
+def stats_warning() -> None:
+    logger.warning(json.dumps({"event": "stats_unavailable"}))
+
+
+async def record_attempt(provider: str, code: str | None, latency_ms: int) -> None:
+    try:
+        await asyncio.wait_for(counter_store.record(provider, code, latency_ms), timeout=0.7)
+    except Exception:
+        stats_warning()
 
 
 class StrictModel(BaseModel):
@@ -142,13 +157,25 @@ async def health(request: Request):
     return {"request_id": request.state.request_id, "status": "ok"}
 
 
+@app.get("/stats")
+async def stats(request: Request):
+    try:
+        providers = await asyncio.wait_for(counter_store.snapshot(), timeout=0.7)
+        available = True
+    except Exception:
+        stats_warning()
+        providers = {name: empty_stats() for name in PROVIDERS}
+        available = False
+    return {"request_id": request.state.request_id, "available": available, "providers": providers}
+
+
 @app.post("/v1/chat", response_model=ChatResponse)
 async def chat(body: ChatRequest, request: Request):
     start = time.monotonic()
     providers = {"gemini": gemini_provider, "groq": groq_provider,
                  "zai": zai_provider, "mock": mock_provider}
     try:
-        provider_name, result, attempts = await route(body, body.provider, providers)
+        provider_name, result, attempts = await route(body, body.provider, providers, record_attempt)
     except RoutingError as exc:
         error = exc.error
         return error_response(request, error.code, error.provider, error.retryable, exc.attempts)

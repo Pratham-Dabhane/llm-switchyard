@@ -1,4 +1,6 @@
 import asyncio
+import time
+from collections.abc import Awaitable, Callable
 from typing import Literal
 
 from pydantic import BaseModel
@@ -32,10 +34,12 @@ class RoutingError(Exception):
         self.attempts = attempts
 
 
-async def route(request: RequestLike, selection: str, providers: dict[str, Provider]
+async def route(request: RequestLike, selection: str, providers: dict[str, Provider],
+                record: Callable[[str, str | None, int], Awaitable[None]] | None = None
                 ) -> tuple[str, ProviderResult, list[Attempt]]:
     attempts: list[Attempt] = []
     for name in AUTO_ORDER if selection == "auto" else (selection,):
+        start = time.monotonic()
         try:
             result = await asyncio.wait_for(providers[name].complete(request), request.timeout_seconds)
             if not result.content.strip():
@@ -47,8 +51,12 @@ async def route(request: RequestLike, selection: str, providers: dict[str, Provi
         except Exception:
             error = ProviderError("provider_error", True, name)
         else:
+            if record:
+                await record(name, None, int((time.monotonic() - start) * 1000))
             attempts.append(SuccessAttempt(provider=name))
             return name, result, attempts
+        if record:
+            await record(name, error.code, int((time.monotonic() - start) * 1000))
         attempts.append(FailedAttempt(provider=name, error_code=error.code))
         if selection != "auto" or error.code not in FALLBACK_CODES:
             raise RoutingError(error, attempts)
