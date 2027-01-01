@@ -52,4 +52,6 @@ def test_stats_shape():
     assert data["request_id"] == response.headers["X-Request-ID"]
     assert set(data) == {"request_id", "available", "providers"}
     for item in data["providers"].values():
-        assert set(item) == {"requests", "successes", "failures", "latency_total_ms", "latency_count"}
+        assert set(item) == {"requests", "successes", "failures", "latency_total_ms", "latency_count",
+                             "attempts_in_window", "success_rate", "p50_latency_ms",
+                             "p95_latency_ms", "error_counts"}
